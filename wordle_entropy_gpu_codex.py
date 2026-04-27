@@ -28,6 +28,7 @@ from src.cuda.cuda_entropy_codex import three_guess_search_cuda_codex
 # Constants
 TOP_PAIRS = 50
 TOP_TRIPLES = 50
+TOP_ANSWER_TRIPLES = 5
 
 
 def single_guess_entropy(matrix_row):
@@ -75,6 +76,7 @@ def run_two_guess_gpu(
     print(f"  Computed {n_allowed:,} entropies in {elapsed:.2f}s")
 
     best_single_entropy = float(np.max(single_entropies))
+    answer_mask = np.array([word in answer_set for word in allowed], dtype=np.bool_)
 
     # Sort by entropy (descending)
     sorted_indices = np.argsort(single_entropies)[::-1].copy()
@@ -163,6 +165,7 @@ def run_three_guess_gpu(
 ):
     """GPU-accelerated 3-word search in row order (i<j<k)."""
     answer_set = set(answers)
+    answer_mask = np.array([word in answer_set for word in allowed], dtype=np.bool_)
     n_allowed = len(allowed)
 
     print("Computing single guess entropies (CPU)...")
@@ -196,6 +199,7 @@ def run_three_guess_gpu(
         gpu_matrix,
         gpu_sorted_indices,
         gpu_sorted_entropies,
+        matrix_u8_cpu=matrix.astype(np.uint8, copy=False),
         sorted_entropies_cpu=sorted_entropies.astype(np.float32, copy=False),
         top_k=TOP_TRIPLES,
         chunk_tasks=chunk_tasks,
@@ -207,6 +211,8 @@ def run_three_guess_gpu(
         dispatch_mode=dispatch_mode,
         h12_cache_base=h12_cache_base,
         floor_source_mode=floor_source_mode,
+        answer_mask=answer_mask,
+        top_answer_k=TOP_ANSWER_TRIPLES,
         return_stats=True,
     )
     total_elapsed = time.time() - search_start
@@ -220,6 +226,22 @@ def run_three_guess_gpu(
             f"({run_stats['cumulative_prune_pct']:.3f}%)"
         )
         print(f"Final floor: {run_stats['floor_bits']:.4f} bits")
+        top_answer_results = run_stats.get("top_answer_results", [])
+        if top_answer_results:
+            best_ans = top_answer_results[0]
+            print(
+                f"Best [+++] cached (top {len(top_answer_results)} kept): "
+                f"{best_ans[0]:.4f} bits"
+            )
+        else:
+            print(
+                f"Best [+++] cached (top {run_stats.get('top_answer_k', TOP_ANSWER_TRIPLES)} kept): none yet"
+            )
+        print(
+            "+++ candidate tracking: "
+            f"seen={run_stats.get('top_answer_seen', 0):,}, "
+            f"heap_updates={run_stats.get('top_answer_heap_updates', 0):,}"
+        )
 
         summary = {
             "mode": 3,
@@ -239,6 +261,19 @@ def run_three_guess_gpu(
         if summary_path is not None:
             Path(summary_path).write_text(json.dumps(summary, indent=2), encoding="utf-8")
             print(f"Final summary JSON: {summary_path}")
+        final_ckpt = run_stats.get("final_checkpoint_file")
+        if final_ckpt:
+            print(f"Final checkpoint snapshot: {final_ckpt}")
+
+    top_answer_results = []
+    if run_stats is not None:
+        top_answer_results = run_stats.get("top_answer_results", [])
+    print(f"\nTop [+++] cached triples (N={TOP_ANSWER_TRIPLES}):")
+    if not top_answer_results:
+        print("  none")
+    else:
+        for h123, i, j, k in top_answer_results:
+            print(f"{allowed[i]} + {allowed[j]} + {allowed[k]} [+++]: {h123:.4f} bits")
 
     print("\nTop three-guess triples (non-adaptive, GPU-accelerated):")
     if verbose:
@@ -248,10 +283,7 @@ def run_three_guess_gpu(
         )
     else:
         print("Legend: word1 + word2 + word3 [flags]: H123 bits")
-    print(
-        "flags: [+++] all answers, [++-] first two only, [+-+] first/third, "
-        "[+--] first only, [-++] last two only, [-+-] second only, [--+] third only, [---] none"
-    )
+    print("Flag key: '+' = answer word, '-' = non-answer allowed word")
 
     for h123, i, j, k in best_triples:
         w1 = allowed[i]

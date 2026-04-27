@@ -8,6 +8,7 @@ import ctypes
 import hashlib
 import heapq
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -23,8 +24,48 @@ KERNEL_SOURCE = CUDA_DIR / "batched_entropy_codex.cu"
 KERNEL_LIB = CUDA_DIR / "batched_entropy_codex.so"
 BLOCK_THREADS = 128
 CHECKPOINT_SCHEMA_VERSION = 4
+BASELINE_WARMUP_CHUNKS = 3
+# Conservative prune-floor safety margin for float32 + fast-math GPU scoring.
+GPU_FLOOR_MARGIN_Q = 2000
 
 _cuda_lib = None
+
+
+def _entropy_q_to_bits(entropy_q: int | float | np.integer | np.floating) -> float:
+    return float(entropy_q) / 1_000_000.0
+
+
+def _entropy_bits_to_q(entropy_bits: float) -> int:
+    return int(round(float(entropy_bits) * 1_000_000.0))
+
+
+def _prune_floor_q_from_bits(entropy_bits: float) -> int:
+    return _entropy_bits_to_q(entropy_bits) - GPU_FLOOR_MARGIN_Q
+
+
+def _restore_heap_bits(entries, precision: str | None, expected_len: int) -> list[tuple[float, ...]]:
+    restored: list[tuple[float, ...]] = []
+    for raw_entry in entries or []:
+        if len(raw_entry) != expected_len:
+            continue
+        score = raw_entry[0]
+        if precision == "bits":
+            score_bits = float(score)
+        else:
+            score_bits = _entropy_q_to_bits(score)
+        restored.append((score_bits, *[int(v) for v in raw_entry[1:]]))
+    return restored
+
+
+def _three_guess_entropy_exact_bits(matrix_u8_cpu: np.ndarray, i_idx: int, j_idx: int, k_idx: int) -> float:
+    codes = (
+        matrix_u8_cpu[i_idx].astype(np.int32) * 243 * 243 +
+        matrix_u8_cpu[j_idx].astype(np.int32) * 243 +
+        matrix_u8_cpu[k_idx].astype(np.int32)
+    )
+    _, counts = np.unique(codes, return_counts=True)
+    probs = counts.astype(np.float64, copy=False) / float(matrix_u8_cpu.shape[1])
+    return float(-np.sum(probs * np.log2(probs)))
 
 
 def _fmt_dhhmm(seconds: float) -> str:
@@ -33,7 +74,7 @@ def _fmt_dhhmm(seconds: float) -> str:
     rem = seconds % 86400
     hours = rem // 3600
     minutes = (rem % 3600) // 60
-    return f"{days}:{hours:02d}:{minutes:02d}"
+    return f"{days:02d}:{hours:02d}:{minutes:02d}"
 
 
 def _fmt_hhmmss(seconds: float) -> str:
@@ -76,6 +117,16 @@ def _fmt_adaptive_duration_labeled(seconds: float) -> str:
     return base
 
 
+def _header_box(title: str, lines: list[str]) -> list[str]:
+    inner_w = max(len(title), *(len(str(line)) for line in lines))
+    sep = "+" + "-" * (inner_w + 2) + "+"
+    out = [sep, f"| {title:^{inner_w}} |", sep]
+    for line in lines:
+        out.append(f"| {str(line):<{inner_w}} |")
+    out.append(sep)
+    return out
+
+
 def _emit_progress(
     progress_mode: str,
     title: str,
@@ -98,9 +149,10 @@ def _emit_progress(
     cumulative_active_threads: int | None,
     chunk_ms: float,
     start_time: float,
-    processed_tasks: int,
+    launched_tasks: int,
+    launched_in_chunk: int,
     total_tasks: int,
-    baseline_chunk_ms: float | None,
+    baseline_launch_rate: float | None,
     cumulative_pruned_threads: int,
     precompute_note: str | None = None,
     prune_count_line: str | None = None,
@@ -118,6 +170,9 @@ def _emit_progress(
     prune_singleton_cumulative: int | None = None,
     last_elevated_chunk_idx: int | None = None,
     last_global_max_chunk_idx: int | None = None,
+    n_answers: int | None = None,
+    answer_best_bits: float | None = None,
+    answer_floor_bits: float | None = None,
 ):
     if progress_mode == "off":
         return
@@ -146,232 +201,364 @@ def _emit_progress(
     eta_s = rem_chunks * avg_chunk_s
     ett_s = elapsed_s + eta_s
     chunk_s = max(chunk_ms / 1000.0, 1e-9)
-    cur_rate = int(round((total_tasks / n_chunks) / chunk_s))
-    avg_rate = int(round(processed_tasks / max(elapsed_s, 1e-9)))
+    cur_rate = int(round(launched_in_chunk / chunk_s))
+    avg_rate = int(round(launched_tasks / max(elapsed_s, 1e-9)))
+
+    def _compact(v: int | float) -> str:
+        fv = float(v)
+        for suffix, scale in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("k", 1e3)):
+            if fv >= scale:
+                return f"{fv/scale:.2f}{suffix}"
+        return f"{int(round(fv)):,}"
+
+    def _ratio_plain(num: int, den: int, *, compact: bool) -> str:
+        if den <= 0:
+            return "N/A"
+        left = _compact(num) if compact else f"{int(num):,}"
+        right = _compact(den) if compact else f"{int(den):,}"
+        return f"{left}/{right} {100.0 * num / max(den, 1):4.1f}%"
+
+    def _fmt_rate(rate: float | int | None, warming: bool = False) -> str:
+        if warming:
+            return "warming"
+        if rate is None or rate <= 0:
+            return "N/A"
+        return f"{float(rate)/1000.0:.1f}k"
 
     baseline_line = "Baseline:   N/A"
     baseline_ett_s = None
     baseline_eta_s = None
-    if baseline_chunk_ms is not None and baseline_chunk_ms > 0:
-        baseline_chunk_s = baseline_chunk_ms / 1000.0
-        baseline_ett_s = baseline_chunk_s * n_chunks
+    if baseline_launch_rate is not None and baseline_launch_rate > 0:
+        baseline_ett_s = total_tasks / baseline_launch_rate
         baseline_eta_s = max(0.0, baseline_ett_s - elapsed_s)
         speedup = baseline_ett_s / max(ett_s, 1e-9)
         baseline_line = (
-            f"Baseline:   ETT@chunk1-rate {_fmt_dhhmm(baseline_ett_s)} "
+            f"Baseline:   ETT@warmup-rate {_fmt_dhhmm(baseline_ett_s)} "
             f"| speedup x{speedup:.2f}"
         )
 
     if progress_mode == "dashboard":
         print("\033[2J\033[H", end="")
-        print(title)
-        print("")
-        if chunking_label is not None:
-            method_line = f"Chunking:   {chunking_label}"
-            if pruning_floor_mode is not None:
-                method_line += f" | Pruning floor: {pruning_floor_mode}"
-            print(method_line)
-            print("")
-        eliminated_chunks = 0
-        eliminated_pct = 0.0
-        progress_text = f"chunk {chunk_idx:,}/{n_chunks:,} ({pct:.3f}%)"
-        pruned_chunks_text = "0 (0.000%)"
-        if n_chunks_original is not None and n_chunks_original != n_chunks:
-            eliminated_chunks = max(0, n_chunks_original - n_chunks)
-            eliminated_pct = 100.0 * eliminated_chunks / max(1, n_chunks_original)
-            pruned_chunks_text = f"{eliminated_chunks:,} ({eliminated_pct:.3f}%) from original {n_chunks_original:,}"
 
-        # Use dispatch-considered accounting when provided (hybrid), else kernel-active accounting.
+        # ── helpers ────────────────────────────────────────────────────
+        def _compact_same(num: int | float, den: int | float):
+            fv = float(max(abs(num), abs(den)))
+            for suffix, scale in (("T", 1e12), ("B", 1e9), ("M", 1e6), ("k", 1e3)):
+                if fv >= scale:
+                    return f"{float(num)/scale:.2f}{suffix}", f"{float(den)/scale:.2f}{suffix}"
+            return f"{int(num)}", f"{int(den)}"
+
+        def _prune_cell(num: int | float, den: int | float) -> str:
+            if den <= 0:
+                return "N/A"
+            n_s, d_s = _compact_same(num, den)
+            pct = 100.0 * num / den
+            return f"{n_s}/{d_s} {f'{pct:.1f}%':>5}"
+
+        avg_chunk_ms = avg_chunk_s * 1000.0
+
+        # ── Header ─────────────────────────────────────────────────────
+        max_entropy = math.log2(n_answers) if n_answers and n_answers > 1 else None
+        header_info_parts = []
+        if n_answers is not None:
+            max_e_str = f"{max_entropy:.4f}" if max_entropy is not None else "N/A"
+            header_info_parts.append(
+                f"answers: {n_answers:,} | theoretical max entropy {max_e_str}"
+            )
+        if chunking_label is not None:
+            mode_str = chunking_label
+            if pruning_floor_mode is not None:
+                mode_str += f" | Pruning floor: {pruning_floor_mode}"
+            header_info_parts.append(mode_str)
+        for line in _header_box(title, header_info_parts):
+            print(line)
+        print("")
+
+        # ── Progress ───────────────────────────────────────────────────
+        n_total = n_chunks_original if n_chunks_original is not None else n_chunks
+        done_total_str = f"{chunk_idx:,}/{n_total:,}"
+        done_revised_str = f"{chunk_idx:,}/{n_chunks:,}"
+        pct_total_str = f"{100.0 * chunk_idx / max(n_total, 1):4.1f}%"
+        pct_revised_str = f"{100.0 * chunk_idx / max(n_chunks, 1):4.1f}%"
+        prog_rows = [
+            ("Chunks", done_total_str, done_revised_str),
+            ("%", pct_total_str, pct_revised_str),
+        ]
+        prog_widths = (13, 19, 19)
+        prog_headers = ("Progress", "Done / Total", "Done / Revised")
+        prog_aligns = ("left", "right", "right")
+        sep_prog = "+" + "+".join("-" * (w + 2) for w in prog_widths) + "+"
+        print("Progress")
+        print(sep_prog)
+        print("| " + " | ".join(f"{h:^{w}}" for h, w in zip(prog_headers, prog_widths)) + " |")
+        print(sep_prog)
+        for r in prog_rows:
+            print(
+                "| " + " | ".join(
+                    f"{str(v):<{w}}" if a == "left" else f"{str(v):>{w}}"
+                    for v, w, a in zip(r, prog_widths, prog_aligns)
+                ) + " |"
+            )
+        print(sep_prog)
+
+        # ── Pruning ────────────────────────────────────────────────────
         current_considered = int(prune_current_considered) if prune_current_considered is not None else int(active_threads)
         cumulative_considered_for_prune = (
             int(cumulative_prune_considered)
             if cumulative_prune_considered is not None else
             int(cumulative_active_threads if cumulative_active_threads is not None else current_considered)
         )
-        current_pct_total = 100.0 * pruned_threads / max(total_tasks, 1)
-        cumulative_pct_total = 100.0 * cumulative_pruned_threads / max(total_tasks, 1)
-        current_pct_considered = 100.0 * pruned_threads / max(current_considered, 1)
-        cumulative_pct_considered = 100.0 * cumulative_pruned_threads / max(cumulative_considered_for_prune, 1)
 
-        p_label_w = 20
-        p_val_w = 64
-
-        def _ptbl_row(label: str, val: str) -> str:
-            return f"| {label:<{p_label_w}} | {val:<{p_val_w}} |"
-
-        def _ptbl_rows_wrapped(label: str, val: str) -> list[str]:
-            chunks = textwrap.wrap(val, width=p_val_w) or [""]
-            rows = []
-            for idx, part in enumerate(chunks):
-                row_label = label if idx == 0 else ""
-                rows.append(_ptbl_row(row_label, part))
-            return rows
-
-        sep_p = "|" + "-" * (len(_ptbl_row("", "")) - 2) + "|"
-        print(sep_p)
-        print(f"| {'Progress & State':^{len(sep_p) - 4}} |")
-        print(sep_p)
-        avg_chunk_ms = avg_chunk_s * 1000.0
-        for row in _ptbl_rows_wrapped("Progress", progress_text):
-            print(row)
-        for row in _ptbl_rows_wrapped("Pruned chunks", pruned_chunks_text):
-            print(row)
-        best_s = f"{best_bits:.4f} bits" if best_bits >= 0.0 else "N/A"
-        gate_s = f"{floor_bits:.4f} bits" if floor_bits >= 0.0 else "N/A"
-        for row in _ptbl_rows_wrapped("Max entropy", f"#1 {best_s} | #{top_k + 1} gate {gate_s}"):
-            print(row)
-        elev_chunk_s = f"{last_elevated_chunk_idx:,}" if last_elevated_chunk_idx is not None else "-"
-        gmax_chunk_s = f"{last_global_max_chunk_idx:,}" if last_global_max_chunk_idx is not None else "-"
-        for row in _ptbl_rows_wrapped("Last update chunk", f"elevated {elev_chunk_s} | global max {gmax_chunk_s}"):
-            print(row)
-        for row in _ptbl_rows_wrapped("Elevated this chunk", f"{candidate_n:,} candidates"):
-            print(row)
-        for row in _ptbl_rows_wrapped("Chunk time", f"current {chunk_ms:.1f} ms, average {avg_chunk_ms:.1f} ms"):
-            print(row)
-        for row in _ptbl_rows_wrapped("Rate", f"current {cur_rate:,} triples/sec, average {avg_rate:,} triples/sec"):
-            print(row)
-        print(sep_p)
-
-        label_w = 22
-        col_w = 20
-
-        def _tbl_row(label: str, cur: str, cum: str) -> str:
-            return f"| {label:<{label_w}} | {cur:>{col_w}} | {cum:>{col_w}} |"
-
-        def _tbl_header(label: str, cur: str, cum: str) -> str:
-            return f"| {label:^{label_w}} | {cur:^{col_w}} | {cum:^{col_w}} |"
-
-        sep = "|" + "-" * (len(_tbl_row("", "", "")) - 2) + "|"
-        print("")
-        print(sep)
-        print(f"| {'Pruning Results':^{len(sep) - 4}} |")
-        print(sep)
-        print(_tbl_header("", "Current Chunk", "Cumulative"))
-        print(sep)
-        # Chunk-level totals in current column; running totals in cumulative column.
-        print(_tbl_row("Total Elements", f"{current_considered:,}", f"{cumulative_considered_for_prune:,}"))
-        print(_tbl_row("Elements Pruned", f"{pruned_threads:,}", f"{cumulative_pruned_threads:,}"))
-        print(_tbl_row("% of Total", f"{current_pct_total:.3f}%", f"{cumulative_pct_total:.3f}%"))
-        print(_tbl_row("% of Considered", f"{current_pct_considered:.3f}%", f"{cumulative_pct_considered:.3f}%"))
+        # Build rows data for per-column numerator alignment
         if (
             prune_tail_current is not None and
             prune_tail_cumulative is not None and
             prune_singleton_current is not None and
             prune_singleton_cumulative is not None
         ):
-            singleton_pct_current = 100.0 * prune_singleton_current / max(pruned_threads, 1)
-            singleton_pct_cumulative = 100.0 * prune_singleton_cumulative / max(cumulative_pruned_threads, 1)
-            print(sep)
-            print(_tbl_header("Prune Mix", "", ""))
-            print(sep)
-            print(_tbl_row("Tail", f"{prune_tail_current:,}", f"{prune_tail_cumulative:,}"))
-            print(_tbl_row("Singleton", f"{prune_singleton_current:,}", f"{prune_singleton_cumulative:,}"))
-            print(_tbl_row("% Singleton", f"{singleton_pct_current:.3f}%", f"{singleton_pct_cumulative:.3f}%"))
-        print(sep)
+            prune_rows_data = [
+                (prune_tail_current, current_considered, prune_tail_cumulative, cumulative_considered_for_prune, prune_tail_cumulative, total_tasks),
+                (prune_singleton_current, current_considered, prune_singleton_cumulative, cumulative_considered_for_prune, prune_singleton_cumulative, total_tasks),
+                (pruned_threads, current_considered, cumulative_pruned_threads, cumulative_considered_for_prune, cumulative_pruned_threads, total_tasks),
+            ]
+            prune_labels = ["Tail prune", "Singleton", "Total triples"]
+        else:
+            prune_rows_data = [
+                (pruned_threads, current_considered, cumulative_pruned_threads, cumulative_considered_for_prune, cumulative_pruned_threads, total_tasks),
+            ]
+            prune_labels = ["Total triples"]
 
-        # Pre-dispatch N^3 line is redundant with the pruning table and intentionally omitted in dashboard mode.
-        if prune_count_line:
-            print(prune_count_line)
+        # Compute per-column numerator strings for alignment
+        col_num_strs = [[], [], []]
+        col_den_strs = [[], [], []]
+        col_pcts = [[], [], []]
+        for cur_n, cur_d, ccon_n, ccon_d, ctot_n, ctot_d in prune_rows_data:
+            for col_i, (num, den) in enumerate([(cur_n, cur_d), (ccon_n, ccon_d), (ctot_n, ctot_d)]):
+                if den <= 0:
+                    col_num_strs[col_i].append(None)
+                    col_den_strs[col_i].append(None)
+                    col_pcts[col_i].append(None)
+                else:
+                    n_s, d_s = _compact_same(num, den)
+                    col_num_strs[col_i].append(n_s)
+                    col_den_strs[col_i].append(d_s)
+                    col_pcts[col_i].append(100.0 * num / den)
+        col_max_w = [
+            max((len(s) for s in col_num_strs[ci] if s is not None), default=3)
+            for ci in range(3)
+        ]
 
-        t_label_w = 12
-        t_elapsed_w = 10
-        t_eta_w = 10
-        t_ett_w = 10
-        t_dabs_w = 10
-        t_dpct_w = 9
-
-        def _ttbl_row(label: str, elapsed_v: str, eta_v: str, ett_v: str, delta_abs_v: str, delta_pct_v: str) -> str:
-            return (
-                f"| {label:<{t_label_w}} | {elapsed_v:>{t_elapsed_w}} | {eta_v:>{t_eta_w}} | "
-                f"{ett_v:>{t_ett_w}} | {delta_abs_v:>{t_dabs_w}} | {delta_pct_v:>{t_dpct_w}} |"
-            )
-
-        sep_t = "|" + "-" * (len(_ttbl_row("", "", "", "", "", "")) - 2) + "|"
+        prune_widths = (13, 20, 23, 21)
+        prune_headers_row = ("Rule", "Current (considered)", "Cumulative (considered)", "Cumulative (total)")
+        sep_prune = "+" + "+".join("-" * (w + 2) for w in prune_widths) + "+"
         print("")
-        print(sep_t)
-        print(f"| {'Timing (dd:hh:mm)':^{len(sep_t) - 4}} |")
-        print(sep_t)
-        delta_merge_w = t_dabs_w + t_dpct_w + 3
-        print(
-            f"| {'':^{t_label_w}} | {'Elapsed':^{t_elapsed_w}} | {'ETA':^{t_eta_w}} | "
-            f"{'ETT':^{t_ett_w}} | {'ΔETT':^{delta_merge_w}} |"
-        )
-        print(sep_t)
+        print("Pruning")
+        print(sep_prune)
+        print("| " + " | ".join(f"{h:^{w}}" for h, w in zip(prune_headers_row, prune_widths)) + " |")
+        print(sep_prune)
+        for row_i, (label, row_d) in enumerate(zip(prune_labels, prune_rows_data)):
+            cells = [label]
+            for col_i in range(3):
+                n_s = col_num_strs[col_i][row_i]
+                d_s = col_den_strs[col_i][row_i]
+                pct = col_pcts[col_i][row_i]
+                num_w = col_max_w[col_i]
+                if n_s is None:
+                    cells.append("N/A")
+                else:
+                    cells.append(f"{n_s:>{num_w}}/{d_s} {f'{pct:.1f}%':>5}")
+            print(
+                "| " + " | ".join(
+                    f"{str(v):<{w}}" if a == "left" else f"{str(v):>{w}}"
+                    for v, w, a in zip(cells, prune_widths, ("left", "right", "right", "right"))
+                ) + " |"
+            )
+        print(sep_prune)
+
+        # ── Floor ──────────────────────────────────────────────────────
+        best_s = f"{best_bits:.4f}" if best_bits >= 0.0 else "N/A"
+        gate_s = f"{floor_bits:.4f}" if floor_bits >= 0.0 else "N/A"
+        ans_best_s = f"{answer_best_bits:.4f}" if answer_best_bits is not None and answer_best_bits >= 0.0 else "N/A"
+        ans_gate_s = f"{answer_floor_bits:.4f}" if answer_floor_bits is not None and answer_floor_bits >= 0.0 else "N/A"
+        floor_rows = [
+            ("Global", best_s, gate_s, "N/A", "N/A"),
+            ("+++", ans_best_s, ans_gate_s, "N/A", "N/A"),
+        ]
+        floor_widths = (6, 7, 7, 16, 16)
+        floor_headers_row = ("Heap", "Top", "Bottom", "Last Promote", "Last Top Promote")
+        sep_floor = "+" + "+".join("-" * (w + 2) for w in floor_widths) + "+"
+        print("")
+        print("Floor")
+        print(sep_floor)
+        print("| " + " | ".join(f"{h:^{w}}" for h, w in zip(floor_headers_row, floor_widths)) + " |")
+        print(sep_floor)
+        for r in floor_rows:
+            print(
+                "| " + " | ".join(
+                    f"{str(v):<{w}}" if a == "left" else f"{str(v):>{w}}"
+                    for v, w, a in zip(r, floor_widths, ("left", "right", "right", "right", "right"))
+                ) + " |"
+            )
+        print(sep_floor)
+
+        # ── Timing ─────────────────────────────────────────────────────
+        speed_model = float(avg_rate) if avg_rate > 0 else None
+        launched_done = float(max(0, launched_tasks))
+        realized_total_actual = max(launched_done, float(total_tasks - cumulative_pruned_threads))
+        if speed_model is not None:
+            eta_todate_s = max(0.0, realized_total_actual - launched_done) / speed_model
+            ett_todate_s = elapsed_s + eta_todate_s
+        else:
+            eta_todate_s = None
+            ett_todate_s = None
+
         if baseline_ett_s is not None and baseline_eta_s is not None:
             original_eta = _fmt_dhhmm(baseline_eta_s)
             original_ett = _fmt_dhhmm(baseline_ett_s)
-            gains_delta_s = ett_s - baseline_ett_s
-            gains_delta_pct = 100.0 * gains_delta_s / max(baseline_ett_s, 1e-9)
+            gains_delta_s = (ett_todate_s - baseline_ett_s) if ett_todate_s is not None else None
+            gains_delta_pct = (
+                100.0 * gains_delta_s / max(baseline_ett_s, 1e-9)
+                if gains_delta_s is not None else None
+            )
         else:
             original_eta = "N/A"
             original_ett = "N/A"
             gains_delta_s = None
             gains_delta_pct = None
         gains_delta_abs = _fmt_signed_dhhmm(gains_delta_s) if gains_delta_s is not None else "N/A"
-        gains_delta_pct_s = f"{gains_delta_pct:+.2f}%" if gains_delta_pct is not None else "N/A"
-        print(_ttbl_row("Original", _fmt_dhhmm(elapsed_s), original_eta, original_ett, "", ""))
-        print(_ttbl_row("To Date", _fmt_dhhmm(elapsed_s), _fmt_dhhmm(eta_s), _fmt_dhhmm(ett_s), gains_delta_abs, gains_delta_pct_s))
+        gains_delta_pct_s = f"{gains_delta_pct:+.1f}%" if gains_delta_pct is not None else "N/A"
+
         if (
             cumulative_prune_considered is not None and
             cumulative_prune_considered > 0 and
-            elapsed_s > 0.0
+            speed_model is not None
         ):
             prune_rate = cumulative_pruned_threads / max(cumulative_prune_considered, 1)
             prune_rate = max(0.0, min(prune_rate, 0.999999))
-            launched_done = max(0.0, cumulative_prune_considered - cumulative_pruned_threads)
-            est_total_launched = max(launched_done, total_tasks * (1.0 - prune_rate))
-            launch_rate = launched_done / max(elapsed_s, 1e-9)
-            rem_launched = max(0.0, est_total_launched - launched_done)
-            eta_prune_s = rem_launched / max(launch_rate, 1e-9)
+            est_total_actual = max(launched_done, total_tasks * (1.0 - prune_rate))
+            rem_actual = max(0.0, est_total_actual - launched_done)
+            eta_prune_s = rem_actual / speed_model
             ett_prune_s = elapsed_s + eta_prune_s
             if baseline_ett_s is not None:
-                ett_delta_s = ett_prune_s - baseline_ett_s
-                ett_delta_pct = 100.0 * ett_delta_s / max(baseline_ett_s, 1e-9)
-                ett_delta_abs = _fmt_signed_dhhmm(ett_delta_s)
-                ett_delta_pct_s = f"{ett_delta_pct:+.2f}%"
+                proj_delta_s = ett_prune_s - baseline_ett_s
+                proj_delta_pct = 100.0 * proj_delta_s / max(baseline_ett_s, 1e-9)
+                proj_delta_abs = _fmt_signed_dhhmm(proj_delta_s)
+                proj_delta_pct_s = f"{proj_delta_pct:+.1f}%"
             else:
-                ett_delta_abs = "N/A"
-                ett_delta_pct_s = "N/A"
-            print(_ttbl_row("Extrapolated", _fmt_dhhmm(elapsed_s), _fmt_dhhmm(eta_prune_s), _fmt_dhhmm(ett_prune_s), ett_delta_abs, ett_delta_pct_s))
+                proj_delta_abs = "N/A"
+                proj_delta_pct_s = "N/A"
+            proj_eta_str = _fmt_dhhmm(eta_prune_s)
+            proj_ett_str = _fmt_dhhmm(ett_prune_s)
+            proj_rate = _fmt_rate(speed_model)
         else:
-            print(_ttbl_row("Extrapolated", _fmt_dhhmm(elapsed_s), "N/A", "N/A", "N/A", "N/A"))
+            proj_delta_abs = "N/A"
+            proj_delta_pct_s = "N/A"
+            proj_eta_str = "N/A"
+            proj_ett_str = "N/A"
+            proj_rate = _fmt_rate(speed_model, warming=True)
+
+        timing_rows = [
+            (
+                "Original",
+                _fmt_dhhmm(elapsed_s),
+                original_eta,
+                original_ett,
+                _fmt_rate(baseline_launch_rate, warming=(baseline_ett_s is None)),
+                "",
+                "",
+            ),
+            (
+                "To Date",
+                _fmt_dhhmm(elapsed_s),
+                _fmt_dhhmm(eta_todate_s) if eta_todate_s is not None else "N/A",
+                _fmt_dhhmm(ett_todate_s) if ett_todate_s is not None else "N/A",
+                _fmt_rate(avg_rate),
+                gains_delta_abs,
+                gains_delta_pct_s,
+            ),
+            (
+                "Projected",
+                _fmt_dhhmm(elapsed_s),
+                proj_eta_str,
+                proj_ett_str,
+                proj_rate,
+                proj_delta_abs,
+                proj_delta_pct_s,
+            ),
+        ]
+        timing_widths = (9, 8, 8, 8, 6, 9, 7)
+        timing_headers_row = ("Track", "Elapsed", "ETA", "ETT", "Rate", "Delta", "Delta %")
+        timing_aligns = ("left", "left", "left", "left", "left", "left", "right")
+        sep_t = "+" + "+".join("-" * (w + 2) for w in timing_widths) + "+"
+        print("")
+        print("Timing")
+        print(sep_t)
+        print("| " + " | ".join(f"{h:^{w}}" for h, w in zip(timing_headers_row, timing_widths)) + " |")
+        print(sep_t)
+        for r in timing_rows:
+            print(
+                "| " + " | ".join(
+                    f"{str(v):<{w}}" if a == "left" else f"{str(v):>{w}}"
+                    for v, w, a in zip(r, timing_widths, timing_aligns)
+                ) + " |"
+            )
         print(sep_t)
 
+        # ── Runtime ────────────────────────────────────────────────────
+        warmup_rate_s = (
+            _fmt_rate(baseline_launch_rate)
+            if baseline_launch_rate is not None and baseline_launch_rate > 0
+            else "warming"
+        )
+        rt_widths = (24, 45)
+        sep_rtA = "+--------------------------+-----------------------------------------------+"
+        sep_rtB = "+----------------+----------------+------------+----------------+----------+"
+
+        print("")
+        print("Runtime")
+        print(sep_rtA)
+        print(f"| {'Metric':<24} | {'Value':<45} |")
+        print(sep_rtA)
+        print(f"| {'Chunk time':<24} | {'cur ' + f'{chunk_ms:.1f} ms' + ' | avg ' + f'{avg_chunk_ms:.1f} ms':<45} |")
+        print(f"| {'Rate (triples/sec)':<24} | {'warmup ' + warmup_rate_s + ' | all ' + _fmt_rate(avg_rate) + ' | cur ' + _fmt_rate(cur_rate):<45} |")
+
         if queue_wait_line:
-            diag_labels = ("CPU Loop", "GPU Execute", "CPU Build", "CPU Overhead")
+            diag_labels = ("CPU loop", "GPU execute", "CPU build", "CPU overhead")
             parsed_metrics = []
             for line in queue_wait_line.splitlines():
                 parts = [p.strip() for p in line.split("|")]
                 if len(parts) >= 3 and parts[0].startswith("cur ") and parts[1].startswith("tot ") and parts[2].startswith("avg "):
                     parsed_metrics.append((parts[0][4:].strip(), parts[1][4:].strip(), parts[2][4:].strip()))
             if parsed_metrics:
-                m_w = 16
-                cur_w = 12
-                tot_w = 12
-                avg_w = 12
+                # Compute % Loop relative to CPU loop avg (first row)
+                def _parse_ms(s: str) -> float | None:
+                    try:
+                        return float(s.replace(" ms", "").strip())
+                    except (ValueError, AttributeError):
+                        return None
 
-                def _rrow(metric: str, cur: str, tot: str, avg: str) -> str:
-                    return f"| {metric:<{m_w}} | {cur:>{cur_w}} | {tot:>{tot_w}} | {avg:>{avg_w}} |"
+                cpu_loop_avg_ms = _parse_ms(parsed_metrics[0][2]) if parsed_metrics else None
 
-                sep_r = "|" + "-" * (len(_rrow("", "", "", "")) - 2) + "|"
-                print("")
-                print(sep_r)
-                print(f"| {'Runtime Notes':^{len(sep_r) - 4}} |")
-                print(sep_r)
-                print(_rrow("Metric", "Current", "Total", "Average"))
-                print(sep_r)
+                print(sep_rtB)
+                print(f"| {'Phase':<14} | {'Cur':<14} | {'Tot':<10} | {'Avg':<14} | {'% Loop':<8} |")
+                print(sep_rtB)
                 for idx, (cur_v, tot_v, avg_v) in enumerate(parsed_metrics):
                     label = diag_labels[idx] if idx < len(diag_labels) else f"Row {idx + 1}"
-                    print(_rrow(label, cur_v, tot_v, avg_v))
-                print(sep_r)
+                    if cpu_loop_avg_ms is not None and cpu_loop_avg_ms > 0:
+                        avg_ms = _parse_ms(avg_v)
+                        if avg_ms is not None:
+                            pct_loop = f"{avg_ms / cpu_loop_avg_ms * 100.0:.1f}%"
+                        else:
+                            pct_loop = "N/A"
+                    else:
+                        pct_loop = "N/A"
+                    print(f"| {label:<14} | {cur_v:<14} | {tot_v:<10} | {avg_v:<14} | {pct_loop:>8} |")
+                print(sep_rtB)
+            else:
+                print(sep_rtA)
         else:
-            print("")
-            print(sep_p)
-            print(f"| {'Runtime Notes':^{len(sep_p) - 4}} |")
-            print(sep_p)
-            for row in _ptbl_rows_wrapped("Status", "No runtime metrics available yet"):
-                print(row)
-            print(sep_p)
+            print(sep_rtA)
+
         print("", flush=True)
         return
 
@@ -594,6 +781,19 @@ def _save_checkpoint(checkpoint_file: str, state: dict):
     os.replace(tmp, checkpoint_file)
 
 
+def _save_timestamped_checkpoint_snapshot(checkpoint_file: str, state: dict) -> str:
+    """Save immutable terminal snapshot alongside live checkpoint."""
+    base = Path(checkpoint_file)
+    ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    candidate = base.with_name(f"{base.name}.final.{ts}.json")
+    suffix = 1
+    while candidate.exists():
+        candidate = base.with_name(f"{base.name}.final.{ts}_{suffix}.json")
+        suffix += 1
+    _save_checkpoint(str(candidate), state)
+    return str(candidate)
+
+
 def _load_checkpoint(checkpoint_file: str) -> dict | None:
     if not checkpoint_file or not os.path.exists(checkpoint_file):
         return None
@@ -769,7 +969,7 @@ def two_guess_search_cuda_codex(
     resume_task_start = 0
     resume_chunk_idx = 1
     elapsed_prev = 0.0
-    baseline_chunk_ms = None
+    baseline_launch_rate = None
     cumulative_pruned_threads = 0
     cumulative_full_prune_blocks = 0
     cumulative_blocks_considered = 0
@@ -808,9 +1008,14 @@ def two_guess_search_cuda_codex(
                     # Exact origin chunk is unknown; best known bound is prior chunk.
                     last_global_max_chunk_idx = int(resume_chunk_idx - 1)
                 elapsed_prev = float(ckpt.get("elapsed_s", 0.0))
-                baseline_chunk_ms = ckpt.get("baseline_chunk_ms")
-                if baseline_chunk_ms is not None:
-                    baseline_chunk_ms = float(baseline_chunk_ms)
+                baseline_launch_rate = ckpt.get("baseline_launch_rate")
+                if baseline_launch_rate is not None:
+                    baseline_launch_rate = float(baseline_launch_rate)
+                elif bool(ckpt.get("baseline_is_warmup_safe", False)):
+                    # Backward-compatible restore from older checkpoint shape.
+                    baseline_chunk_ms = ckpt.get("baseline_chunk_ms")
+                    if baseline_chunk_ms is not None:
+                        baseline_launch_rate = float(chunk_tasks) / max(float(baseline_chunk_ms) / 1000.0, 1e-9)
                 cumulative_pruned_threads = int(ckpt.get("cumulative_pruned_threads", 0))
                 cumulative_full_prune_blocks = int(ckpt.get("cumulative_full_prune_blocks", 0))
                 cumulative_blocks_considered = int(ckpt.get("cumulative_blocks_considered", 0))
@@ -837,7 +1042,9 @@ def two_guess_search_cuda_codex(
     else:
         raise ValueError(f"Unknown launch_mode: {launch_mode}")
 
+    last_chunk_idx = max(0, resume_chunk_idx - 1)
     for chunk_idx, task_start, n_tasks in ranges:
+        last_chunk_idx = chunk_idx
         chunk_t0 = time.perf_counter()
         floor_q.fill_(current_floor_q)
         out_count.zero_()
@@ -938,8 +1145,9 @@ def two_guess_search_cuda_codex(
             best_q = max((entry[0] for entry in top_heap), default=-1)
             best_bits = (best_q / 1_000_000.0) if best_q >= 0 else -1.0
             chunk_ms = (time.perf_counter() - chunk_t0) * 1000.0
-            if baseline_chunk_ms is None:
-                baseline_chunk_ms = chunk_ms
+            # Seed baseline after a short warmup to avoid first-launch distortion.
+            if baseline_launch_rate is None and chunk_idx >= BASELINE_WARMUP_CHUNKS:
+                baseline_launch_rate = float(n_tasks) / max(chunk_ms / 1000.0, 1e-9)
             processed_tasks = int(min(task_start + n_tasks, total_pairs))
             _emit_progress(
                 progress_mode=progress_mode,
@@ -963,15 +1171,17 @@ def two_guess_search_cuda_codex(
                 cumulative_active_threads=cumulative_active_threads,
                 chunk_ms=chunk_ms,
                 start_time=run_t0,
-                processed_tasks=processed_tasks,
+                launched_tasks=processed_tasks,
+                launched_in_chunk=n_tasks,
                 total_tasks=total_pairs,
-                baseline_chunk_ms=baseline_chunk_ms,
+                baseline_launch_rate=baseline_launch_rate,
                 cumulative_pruned_threads=cumulative_pruned_threads,
                 precompute_note=precompute_note,
                 prune_current_considered=active_threads,
                 cumulative_prune_considered=cumulative_active_threads,
                 last_elevated_chunk_idx=last_elevated_chunk_idx,
                 last_global_max_chunk_idx=last_global_max_chunk_idx,
+                n_answers=n_answers,
             )
 
         if checkpoint_file and launch_mode == "chunked":
@@ -996,7 +1206,8 @@ def two_guess_search_cuda_codex(
                 "next_task_start": next_task_start,
                 "next_chunk_idx": int(chunk_idx + 1),
                 "elapsed_s": float(max(0.0, time.perf_counter() - run_t0)),
-                "baseline_chunk_ms": baseline_chunk_ms,
+                "baseline_launch_rate": baseline_launch_rate,
+                "baseline_is_warmup_safe": bool(baseline_launch_rate is not None),
                 "cumulative_pruned_threads": int(cumulative_pruned_threads),
                 "cumulative_full_prune_blocks": int(cumulative_full_prune_blocks),
                 "cumulative_blocks_considered": int(cumulative_blocks_considered),
@@ -1004,6 +1215,39 @@ def two_guess_search_cuda_codex(
                 "completed": bool(next_task_start >= total_pairs),
             }
             _save_checkpoint(checkpoint_file, state)
+
+    elapsed_s_final = max(0.0, time.perf_counter() - run_t0)
+    if checkpoint_file and launch_mode == "chunked":
+        final_state = {
+            "version": CHECKPOINT_SCHEMA_VERSION,
+            "kind": "two_guess",
+            "total_tasks": int(total_pairs),
+            "chunk_tasks": int(chunk_tasks),
+            "launch_mode": launch_mode,
+            "pair_order": pair_order,
+            "top_k": int(top_k),
+            "current_floor_q": int(current_floor_q),
+            "global_best_q": int(global_best_q),
+            "top_heap": [list(x) for x in top_heap],
+            "last_elevated_chunk_idx": (
+                int(last_elevated_chunk_idx) if last_elevated_chunk_idx is not None else None
+            ),
+            "last_global_max_chunk_idx": (
+                int(last_global_max_chunk_idx) if last_global_max_chunk_idx is not None else None
+            ),
+            "next_task_start": int(total_pairs),
+            "next_chunk_idx": int(last_chunk_idx + 1),
+            "elapsed_s": float(elapsed_s_final),
+            "baseline_launch_rate": baseline_launch_rate,
+            "baseline_is_warmup_safe": bool(baseline_launch_rate is not None),
+            "cumulative_pruned_threads": int(cumulative_pruned_threads),
+            "cumulative_full_prune_blocks": int(cumulative_full_prune_blocks),
+            "cumulative_blocks_considered": int(cumulative_blocks_considered),
+            "cumulative_active_threads": int(cumulative_active_threads),
+            "completed": True,
+        }
+        _save_checkpoint(checkpoint_file, final_state)
+        _save_timestamped_checkpoint_snapshot(checkpoint_file, final_state)
 
     results = []
     for entropy_q_val, i_idx, j_idx in top_heap:
@@ -1017,6 +1261,7 @@ def three_guess_search_cuda_codex(
     matrix_u8_gpu: torch.Tensor,
     sorted_indices_gpu: torch.Tensor,
     sorted_entropies_gpu: torch.Tensor,
+    matrix_u8_cpu: np.ndarray | None = None,
     sorted_entropies_cpu: np.ndarray | None = None,
     top_k: int = 50,
     chunk_tasks: int = 2_000_000,
@@ -1028,6 +1273,8 @@ def three_guess_search_cuda_codex(
     dispatch_mode: str = "geometric",
     h12_cache_base: str = ".gpu_h12_cache",
     floor_source_mode: str = "t-1",
+    answer_mask: np.ndarray | None = None,
+    top_answer_k: int = 5,
     return_stats: bool = False,
 ):
     """
@@ -1042,6 +1289,8 @@ def three_guess_search_cuda_codex(
     assert matrix_u8_gpu.is_cuda and matrix_u8_gpu.dtype == torch.uint8
     assert sorted_indices_gpu.is_cuda and sorted_indices_gpu.dtype == torch.int32
     assert sorted_entropies_gpu.is_cuda and sorted_entropies_gpu.dtype == torch.float32
+    if matrix_u8_cpu is None:
+        raise ValueError("three_guess_search_cuda_codex requires matrix_u8_cpu for exact rescoring")
 
     n_allowed, n_answers = matrix_u8_gpu.shape
     total_triples = n_allowed * (n_allowed - 1) * (n_allowed - 2) // 6
@@ -1059,15 +1308,21 @@ def three_guess_search_cuda_codex(
     out_j = torch.empty((append_capacity,), dtype=torch.int32, device="cuda")
     out_k = torch.empty((append_capacity,), dtype=torch.int32, device="cuda")
 
-    top_heap = []  # min-heap of (entropy_q, i, j, k)
+    top_heap = []  # min-heap of (entropy_bits, i, j, k)
+    top_answer_heap = []  # min-heap of (entropy_bits, i, j, k) where all are answers
+    top_answer_seen = 0
+    top_answer_heap_updates = 0
+    current_floor_bits = -1.0
+    global_best_bits = -1.0
     current_floor_q = -1
-    global_best_q = -1
+    current_answer_floor_bits = -1.0
+    current_answer_floor_q = -1
     last_elevated_chunk_idx = None
     last_global_max_chunk_idx = None
     resume_task_start = 0
     resume_chunk_idx = 1
     elapsed_prev = 0.0
-    baseline_chunk_ms = None
+    baseline_launch_rate = None
     scheduler_pruned_total = 0
     scheduler_pruned_tail_total = 0
     scheduler_pruned_singleton_total = 0
@@ -1086,6 +1341,15 @@ def three_guess_search_cuda_codex(
     cpu_overhead_samples = 0
     chunk_non_gpu_ms_total = 0.0
     chunk_non_gpu_samples = 0
+    answer_mask_arr = None
+    sorted_is_answer = None
+    if answer_mask is not None:
+        answer_mask_arr = np.asarray(answer_mask, dtype=np.bool_)
+        if answer_mask_arr.shape != (n_allowed,):
+            raise ValueError(
+                f"answer_mask must have shape ({n_allowed},), got {answer_mask_arr.shape}"
+            )
+    top_answer_k = max(0, int(top_answer_k))
 
     if dispatch_mode not in ("geometric", "hybrid"):
         raise ValueError(f"Unknown dispatch_mode: {dispatch_mode}")
@@ -1102,6 +1366,9 @@ def three_guess_search_cuda_codex(
         # Quantized sorted single entropies, matching kernel floor quantization.
         ent_q_sorted = np.rint(sorted_entropies_cpu.astype(np.float64) * 1_000_000.0).astype(np.int32)
         neg_ent_q = -ent_q_sorted.astype(np.int64)
+        sorted_idx_cpu = sorted_indices_gpu.cpu().numpy().astype(np.int32, copy=False)
+        if answer_mask_arr is not None:
+            sorted_is_answer = answer_mask_arr[sorted_idx_cpu]
         h12_q_pairs, precompute_note = load_or_build_h12_q_cache_gpu(
             matrix_u8_gpu=matrix_u8_gpu,
             sorted_indices_gpu=sorted_indices_gpu,
@@ -1109,6 +1376,21 @@ def three_guess_search_cuda_codex(
             cache_base=h12_cache_base,
             chunk_tasks=chunk_tasks,
         )
+        if sorted_is_answer is not None:
+            answer_pos_sorted = np.flatnonzero(sorted_is_answer).astype(np.int32, copy=False)
+            answer_neg_ent_q = -ent_q_sorted[answer_pos_sorted].astype(np.int64, copy=False)
+            answer_top1_suffix_q = np.full(n_allowed + 1, -1, dtype=np.int32)
+            best_answer_q = -1
+            for pos in range(n_allowed - 1, -1, -1):
+                if bool(sorted_is_answer[pos]):
+                    ent_q_pos = int(ent_q_sorted[pos])
+                    if ent_q_pos > best_answer_q:
+                        best_answer_q = ent_q_pos
+                answer_top1_suffix_q[pos] = best_answer_q
+        else:
+            answer_pos_sorted = np.empty((0,), dtype=np.int32)
+            answer_neg_ent_q = np.empty((0,), dtype=np.int64)
+            answer_top1_suffix_q = np.full(n_allowed + 1, -1, dtype=np.int32)
         # Scheduler scan state over sorted index geometry.
         sched_i = 0
         sched_j = 1
@@ -1131,29 +1413,73 @@ def three_guess_search_cuda_codex(
                 ckpt.get("dispatch_mode", "geometric") == dispatch_mode and
                 ckpt.get("floor_source_mode", "t-1") == floor_source_mode
             ):
-                top_heap = [
-                    (int(a), int(b), int(c), int(d))
-                    for (a, b, c, d) in ckpt.get("top_heap", [])
-                ]
+                heap_precision = str(ckpt.get("top_heap_precision", "q"))
+                answer_heap_precision = str(ckpt.get("top_answer_heap_precision", heap_precision))
+                top_heap = _restore_heap_bits(ckpt.get("top_heap", []), heap_precision, 4)
                 heapq.heapify(top_heap)
-                current_floor_q = int(ckpt.get("current_floor_q", -1))
-                global_best_q = int(ckpt.get("global_best_q", max((x[0] for x in top_heap), default=-1)))
+                top_answer_heap = _restore_heap_bits(
+                    ckpt.get("top_answer_heap", []),
+                    answer_heap_precision,
+                    4,
+                )
+                heapq.heapify(top_answer_heap)
+                while len(top_answer_heap) > top_answer_k:
+                    heapq.heappop(top_answer_heap)
+                top_answer_seen = int(ckpt.get("top_answer_seen", 0))
+                top_answer_heap_updates = int(ckpt.get("top_answer_heap_updates", 0))
+                current_floor_bits = float(
+                    ckpt.get(
+                        "current_floor_bits",
+                        _entropy_q_to_bits(ckpt.get("current_floor_q", -1))
+                        if ckpt.get("current_floor_q", -1) >= 0 else
+                        max((x[0] for x in top_heap), default=-1.0)
+                    )
+                )
+                global_best_bits = float(
+                    ckpt.get(
+                        "global_best_bits",
+                        _entropy_q_to_bits(ckpt.get("global_best_q", -1))
+                        if ckpt.get("global_best_q", -1) >= 0 else
+                        max((x[0] for x in top_heap), default=-1.0)
+                    )
+                )
+                current_floor_q = (
+                    _prune_floor_q_from_bits(current_floor_bits)
+                    if current_floor_bits >= 0.0 else -1
+                )
+                current_answer_floor_bits = float(
+                    ckpt.get(
+                        "current_answer_floor_bits",
+                        max((x[0] for x in top_answer_heap), default=-1.0),
+                    )
+                )
+                if len(top_answer_heap) == top_answer_k and current_answer_floor_bits >= 0.0:
+                    current_answer_floor_q = _prune_floor_q_from_bits(current_answer_floor_bits)
+                else:
+                    current_answer_floor_q = int(ckpt.get("current_answer_floor_q", -1))
+                    if current_answer_floor_q < 0:
+                        current_answer_floor_q = -1
                 last_elevated_chunk_idx = ckpt.get("last_elevated_chunk_idx")
                 last_global_max_chunk_idx = ckpt.get("last_global_max_chunk_idx")
                 resume_task_start = int(ckpt.get("next_task_start", 0))
                 resume_chunk_idx = int(ckpt.get("next_chunk_idx", 1))
                 if (
                     last_global_max_chunk_idx is None
-                    and global_best_q >= 0
+                    and global_best_bits >= 0.0
                     and resume_chunk_idx > 1
                 ):
                     # Backfill provenance for checkpoints that predate this field.
                     # Exact origin chunk is unknown; best known bound is prior chunk.
                     last_global_max_chunk_idx = int(resume_chunk_idx - 1)
                 elapsed_prev = float(ckpt.get("elapsed_s", 0.0))
-                baseline_chunk_ms = ckpt.get("baseline_chunk_ms")
-                if baseline_chunk_ms is not None:
-                    baseline_chunk_ms = float(baseline_chunk_ms)
+                baseline_launch_rate = ckpt.get("baseline_launch_rate")
+                if baseline_launch_rate is not None:
+                    baseline_launch_rate = float(baseline_launch_rate)
+                elif bool(ckpt.get("baseline_is_warmup_safe", False)):
+                    # Backward-compatible restore from older checkpoint shape.
+                    baseline_chunk_ms = ckpt.get("baseline_chunk_ms")
+                    if baseline_chunk_ms is not None:
+                        baseline_launch_rate = float(chunk_tasks) / max(float(baseline_chunk_ms) / 1000.0, 1e-9)
                 scheduler_pruned_total = int(ckpt.get("scheduler_pruned_total", 0))
                 scheduler_pruned_tail_total = int(ckpt.get("scheduler_pruned_tail_total", 0))
                 scheduler_pruned_singleton_total = int(ckpt.get("scheduler_pruned_singleton_total", 0))
@@ -1234,7 +1560,7 @@ def three_guess_search_cuda_codex(
     else:
         raise ValueError(f"Unknown launch_mode: {launch_mode}")
 
-    def _build_hybrid_chunk(max_tasks: int, floor_q_cur: int):
+    def _build_hybrid_chunk(max_tasks: int, floor_q_cur: int, answer_floor_q_cur: int):
         nonlocal sched_i, sched_j, sched_k
         nonlocal scheduler_pruned_total, scheduler_pruned_tail_total, scheduler_pruned_singleton_total
         out_i = []
@@ -1258,12 +1584,30 @@ def three_guess_search_cuda_codex(
                 continue
 
             h12_q = int(h12_q_pairs[pair_row_id(sched_i, sched_j, n_allowed)])
+            pair_can_be_answer = (
+                sorted_is_answer is not None
+                and bool(sorted_is_answer[sched_i])
+                and bool(sorted_is_answer[sched_j])
+            )
             thresh_q = floor_q_cur - h12_q
             # ent_q_sorted is descending. pass_end is first k with ent_q <= thresh.
             pass_end = int(np.searchsorted(neg_ent_q, -int(thresh_q), side="left"))
             if pass_end > n:
                 pass_end = n
-            if pass_end <= sched_k:
+            answer_pass_end = sched_k
+            if pair_can_be_answer and answer_floor_q_cur >= 0:
+                answer_best_q = int(answer_top1_suffix_q[sched_k])
+                if answer_best_q >= 0 and h12_q + answer_best_q > answer_floor_q_cur:
+                    ans_thresh_q = answer_floor_q_cur - h12_q
+                    ans_ent_end = int(np.searchsorted(answer_neg_ent_q, -int(ans_thresh_q), side="left"))
+                    ans_pos_start = int(np.searchsorted(answer_pos_sorted, sched_k, side="left"))
+                    if ans_ent_end > ans_pos_start:
+                        if ans_ent_end > answer_pos_sorted.size:
+                            answer_pass_end = n
+                        else:
+                            answer_pass_end = int(answer_pos_sorted[ans_ent_end - 1]) + 1
+            scan_end = max(pass_end, answer_pass_end)
+            if scan_end <= sched_k:
                 # Remaining k suffix for this pair is fully pruned.
                 additional_pruned += (n - sched_k)
                 additional_tail += (n - sched_k)
@@ -1273,21 +1617,31 @@ def three_guess_search_cuda_codex(
                 sched_k = sched_j + 1
                 continue
 
-            take = min(pass_end - sched_k, max_tasks - len(out_i))
+            take = min(scan_end - sched_k, max_tasks - len(out_i))
             if take > 0:
                 ks = np.arange(sched_k, sched_k + take, dtype=np.int32)
                 # Symmetric entangled pruning:
-                # keep only if all three upper bounds can still beat floor.
+                # keep only if candidate can still beat the global floor or, for
+                # answer-only triples, the answer-only floor.
                 row_base_i = sched_i * n_allowed - (sched_i * (sched_i + 1)) // 2
                 row_base_j = sched_j * n_allowed - (sched_j * (sched_j + 1)) // 2
                 idx_13 = row_base_i + (ks - sched_i - 1)
                 idx_23 = row_base_j + (ks - sched_j - 1)
                 h13_q = h12_q_pairs[idx_13]
                 h23_q = h12_q_pairs[idx_23]
-                keep_mask = (
+                keep_global = (
                     (h13_q.astype(np.int64) + int(ent_q_sorted[sched_j]) > floor_q_cur) &
                     (h23_q.astype(np.int64) + int(ent_q_sorted[sched_i]) > floor_q_cur)
                 )
+                if pair_can_be_answer and answer_floor_q_cur >= 0:
+                    answer_candidate_mask = sorted_is_answer[ks]
+                    keep_answer = (
+                        (h13_q.astype(np.int64) + int(ent_q_sorted[sched_j]) > answer_floor_q_cur) |
+                        (h23_q.astype(np.int64) + int(ent_q_sorted[sched_i]) > answer_floor_q_cur)
+                    )
+                    keep_mask = keep_global | (answer_candidate_mask & keep_answer)
+                else:
+                    keep_mask = keep_global
                 kept_ks = ks[keep_mask]
                 dropped = int(ks.size - kept_ks.size)
                 if dropped > 0:
@@ -1301,8 +1655,9 @@ def three_guess_search_cuda_codex(
                     out_k.extend(kept_ks.tolist())
                 sched_k += int(take)
 
-            if sched_k >= pass_end:
-                tail = n - pass_end
+            if sched_k >= scan_end:
+                tail_start = pass_end if not pair_can_be_answer else max(pass_end, answer_pass_end)
+                tail = n - tail_start
                 if tail > 0:
                     additional_pruned += tail
                     additional_tail += tail
@@ -1325,7 +1680,9 @@ def three_guess_search_cuda_codex(
     prev_chunk_return_ts = None
     last_dispatch_gap_ms = 0.0
     if dispatch_mode == "hybrid":
-        ti0, tj0, tk0, add0, tail0, sing0 = _build_hybrid_chunk(chunk_tasks, current_floor_q)
+        ti0, tj0, tk0, add0, tail0, sing0 = _build_hybrid_chunk(
+            chunk_tasks, current_floor_q, current_answer_floor_q
+        )
         if ti0.size > 0:
             pending_chunk = (ti0, tj0, tk0, add0, tail0, sing0)
     for chunk_idx, task_start, n_tasks in ranges:
@@ -1395,7 +1752,9 @@ def three_guess_search_cuda_codex(
             if floor_source_mode == "t-1":
                 # Build next chunk on stale floor while GPU executes current chunk.
                 build_t0 = time.perf_counter()
-                ti_next, tj_next, tk_next, add_next, tail_next, sing_next = _build_hybrid_chunk(chunk_tasks, dispatch_floor_q)
+                ti_next, tj_next, tk_next, add_next, tail_next, sing_next = _build_hybrid_chunk(
+                    chunk_tasks, dispatch_floor_q, current_answer_floor_q
+                )
                 cpu_build_ms_last = (time.perf_counter() - build_t0) * 1000.0
                 cpu_build_ms_total += max(0.0, cpu_build_ms_last)
                 cpu_build_samples += 1
@@ -1475,27 +1834,54 @@ def three_guess_search_cuda_codex(
 
         if candidate_n > 0:
             last_elevated_chunk_idx = int(chunk_idx)
-            q = out_entropy_q[:candidate_n].cpu().numpy()
             ii = out_i[:candidate_n].cpu().numpy()
             jj = out_j[:candidate_n].cpu().numpy()
             kk = out_k[:candidate_n].cpu().numpy()
-            for entropy_q_val, i_idx, j_idx, k_idx in zip(q, ii, jj, kk):
-                entry = (int(entropy_q_val), int(i_idx), int(j_idx), int(k_idx))
+            for i_idx, j_idx, k_idx in zip(ii, jj, kk):
+                entry = (
+                    _three_guess_entropy_exact_bits(matrix_u8_cpu, int(i_idx), int(j_idx), int(k_idx)),
+                    int(i_idx),
+                    int(j_idx),
+                    int(k_idx),
+                )
                 if len(top_heap) < top_k:
                     heapq.heappush(top_heap, entry)
                 elif entry[0] > top_heap[0][0]:
                     heapq.heapreplace(top_heap, entry)
+                if (
+                    answer_mask_arr is not None
+                    and top_answer_k > 0
+                    and answer_mask_arr[entry[1]]
+                    and answer_mask_arr[entry[2]]
+                    and answer_mask_arr[entry[3]]
+                ):
+                    top_answer_seen += 1
+                    if len(top_answer_heap) < top_answer_k:
+                        heapq.heappush(top_answer_heap, entry)
+                        top_answer_heap_updates += 1
+                    elif entry[0] > top_answer_heap[0][0]:
+                        heapq.heapreplace(top_answer_heap, entry)
+                        top_answer_heap_updates += 1
 
             if len(top_heap) == top_k:
-                current_floor_q = top_heap[0][0]
-            chunk_best_q = max((entry[0] for entry in top_heap), default=-1)
-            if chunk_best_q > global_best_q:
-                global_best_q = int(chunk_best_q)
+                current_floor_bits = top_heap[0][0]
+                current_floor_q = _prune_floor_q_from_bits(current_floor_bits)
+            if len(top_answer_heap) == top_answer_k:
+                current_answer_floor_bits = top_answer_heap[0][0]
+                current_answer_floor_q = _prune_floor_q_from_bits(current_answer_floor_bits)
+            else:
+                current_answer_floor_bits = -1.0
+                current_answer_floor_q = -1
+            chunk_best_bits = max((entry[0] for entry in top_heap), default=-1.0)
+            if chunk_best_bits > global_best_bits:
+                global_best_bits = float(chunk_best_bits)
                 last_global_max_chunk_idx = int(chunk_idx)
 
         if dispatch_mode == "hybrid" and floor_source_mode == "t":
             build_t0 = time.perf_counter()
-            ti_next, tj_next, tk_next, add_next, tail_next, sing_next = _build_hybrid_chunk(chunk_tasks, current_floor_q)
+            ti_next, tj_next, tk_next, add_next, tail_next, sing_next = _build_hybrid_chunk(
+                chunk_tasks, current_floor_q, current_answer_floor_q
+            )
             cpu_build_ms_last = (time.perf_counter() - build_t0) * 1000.0
             cpu_build_ms_total += max(0.0, cpu_build_ms_last)
             cpu_build_overhang_ms_last = max(0.0, cpu_build_ms_last)  # floor(t) build is fully serialized.
@@ -1545,9 +1931,8 @@ def three_guess_search_cuda_codex(
                 covered = min(task_start + n_tasks, total_triples)
                 n_chunks_display = n_chunks
             pct = 100.0 * covered / total_triples
-            floor_bits = (current_floor_q / 1_000_000.0) if current_floor_q >= 0 else -1.0
-            best_q = max((entry[0] for entry in top_heap), default=-1)
-            best_bits = (best_q / 1_000_000.0) if best_q >= 0 else -1.0
+            floor_bits = current_floor_bits if current_floor_bits >= 0.0 else -1.0
+            best_bits = max((entry[0] for entry in top_heap), default=-1.0)
             chunk_ms = (time.perf_counter() - chunk_t0) * 1000.0
             if dispatch_mode == "hybrid" and gpu_chunk_ms_last > 0.0:
                 cpu_loop_ms_total += chunk_ms
@@ -1557,9 +1942,9 @@ def three_guess_search_cuda_codex(
                 cpu_overhead_ms_last = max(0.0, chunk_ms - gpu_chunk_ms_last)
                 cpu_overhead_ms_total += cpu_overhead_ms_last
                 cpu_overhead_samples += 1
-            if baseline_chunk_ms is None:
-                baseline_chunk_ms = chunk_ms
-            processed_tasks = int(covered)
+            # Seed baseline after a short warmup to avoid first-launch distortion.
+            if baseline_launch_rate is None and chunk_idx >= BASELINE_WARMUP_CHUNKS:
+                baseline_launch_rate = float(n_tasks) / max(chunk_ms / 1000.0, 1e-9)
             if dispatch_mode == "hybrid" and gpu_exec_samples > 0:
                 cpu_loop_current_ms = chunk_ms
                 cpu_loop_total_s = cpu_loop_ms_total / 1000.0
@@ -1616,9 +2001,10 @@ def three_guess_search_cuda_codex(
                 cumulative_active_threads=cumulative_active_threads,
                 chunk_ms=chunk_ms,
                 start_time=run_t0,
-                processed_tasks=processed_tasks,
+                launched_tasks=processed_tasks_running,
+                launched_in_chunk=n_tasks,
                 total_tasks=total_triples,
-                baseline_chunk_ms=baseline_chunk_ms,
+                baseline_launch_rate=baseline_launch_rate,
                 cumulative_pruned_threads=cumulative_pruned_threads,
                 precompute_note=precompute_note,
                 prune_count_line=None,
@@ -1642,6 +2028,9 @@ def three_guess_search_cuda_codex(
                 ),
                 last_elevated_chunk_idx=last_elevated_chunk_idx,
                 last_global_max_chunk_idx=last_global_max_chunk_idx,
+                n_answers=n_answers,
+                answer_best_bits=max((e[0] for e in top_answer_heap), default=-1.0) if top_answer_heap else None,
+                answer_floor_bits=top_answer_heap[0][0] if len(top_answer_heap) > 0 else None,
             )
 
         if checkpoint_file and launch_mode == "chunked":
@@ -1658,9 +2047,19 @@ def three_guess_search_cuda_codex(
                 "chunk_tasks": int(chunk_tasks),
                 "launch_mode": launch_mode,
                 "top_k": int(top_k),
+                "top_heap_precision": "bits",
+                "top_answer_heap_precision": "bits",
+                "current_floor_bits": float(current_floor_bits),
+                "current_answer_floor_bits": float(current_answer_floor_bits),
+                "global_best_bits": float(global_best_bits),
                 "current_floor_q": int(current_floor_q),
-                "global_best_q": int(global_best_q),
+                "current_answer_floor_q": int(current_answer_floor_q),
+                "global_best_q": int(_entropy_bits_to_q(global_best_bits)) if global_best_bits >= 0.0 else -1,
                 "top_heap": [list(x) for x in top_heap],
+                "top_answer_k": int(top_answer_k),
+                "top_answer_heap": [list(x) for x in top_answer_heap],
+                "top_answer_seen": int(top_answer_seen),
+                "top_answer_heap_updates": int(top_answer_heap_updates),
                 "last_elevated_chunk_idx": (
                     int(last_elevated_chunk_idx) if last_elevated_chunk_idx is not None else None
                 ),
@@ -1670,7 +2069,8 @@ def three_guess_search_cuda_codex(
                 "next_task_start": next_task_start,
                 "next_chunk_idx": int(chunk_idx + 1),
                 "elapsed_s": float(max(0.0, time.perf_counter() - run_t0)),
-                "baseline_chunk_ms": baseline_chunk_ms,
+                "baseline_launch_rate": baseline_launch_rate,
+                "baseline_is_warmup_safe": bool(baseline_launch_rate is not None),
                 "cumulative_pruned_threads": int(cumulative_pruned_threads),
                 "cumulative_full_prune_blocks": int(cumulative_full_prune_blocks),
                 "cumulative_blocks_considered": int(cumulative_blocks_considered),
@@ -1710,10 +2110,10 @@ def three_guess_search_cuda_codex(
         )
 
     results = []
-    for entropy_q_val, i_idx, j_idx, k_idx in top_heap:
+    for entropy_bits_val, i_idx, j_idx, k_idx in top_heap:
         results.append(
             (
-                float(entropy_q_val) / 1_000_000.0,
+                float(entropy_bits_val),
                 int(i_idx),
                 int(j_idx),
                 int(k_idx),
@@ -1721,6 +2121,15 @@ def three_guess_search_cuda_codex(
         )
 
     results.sort(reverse=True)
+    top_answer_results = [
+        (
+            float(entropy_bits_val),
+            int(i_idx),
+            int(j_idx),
+            int(k_idx),
+        )
+        for entropy_bits_val, i_idx, j_idx, k_idx in sorted(top_answer_heap, reverse=True)
+    ]
     elapsed_s_final = max(0.0, time.perf_counter() - run_t0)
     prune_considered_final = (
         int(cumulative_considered) if dispatch_mode == "hybrid" else int(cumulative_active_threads)
@@ -1731,7 +2140,8 @@ def three_guess_search_cuda_codex(
         "dispatch_mode": dispatch_mode,
         "floor_source_mode": floor_source_mode,
         "total_triples": int(total_triples),
-        "floor_bits": (current_floor_q / 1_000_000.0) if current_floor_q >= 0 else -1.0,
+        "floor_bits": float(current_floor_bits) if current_floor_bits >= 0.0 else -1.0,
+        "answer_floor_bits": float(current_answer_floor_bits) if current_answer_floor_bits >= 0.0 else -1.0,
         "elapsed_s": float(elapsed_s_final),
         "cumulative_pruned_threads": int(cumulative_pruned_threads),
         "cumulative_considered": int(prune_considered_final),
@@ -1740,7 +2150,75 @@ def three_guess_search_cuda_codex(
         "cumulative_blocks_considered": int(cumulative_blocks_considered),
         "dispatch_latency_ms_total": float(dispatch_latency_ms_total),
         "dispatch_latency_pct_runtime": float(dispatch_latency_pct_final),
+        "top_answer_k": int(top_answer_k),
+        "top_answer_seen": int(top_answer_seen),
+        "top_answer_heap_updates": int(top_answer_heap_updates),
+        "top_answer_results": top_answer_results,
     }
+    if checkpoint_file and launch_mode == "chunked":
+        # Persist a terminal checkpoint snapshot so completion state is explicit.
+        final_state = {
+            "version": CHECKPOINT_SCHEMA_VERSION,
+            "kind": "three_guess",
+            "dispatch_mode": dispatch_mode,
+            "floor_source_mode": floor_source_mode,
+            "total_tasks": int(total_triples),
+            "chunk_tasks": int(chunk_tasks),
+            "launch_mode": launch_mode,
+            "top_k": int(top_k),
+            "top_heap_precision": "bits",
+            "top_answer_heap_precision": "bits",
+            "current_floor_bits": float(current_floor_bits),
+            "current_answer_floor_bits": float(current_answer_floor_bits),
+            "global_best_bits": float(global_best_bits),
+            "current_floor_q": int(current_floor_q),
+            "current_answer_floor_q": int(current_answer_floor_q),
+            "global_best_q": int(_entropy_bits_to_q(global_best_bits)) if global_best_bits >= 0.0 else -1,
+            "top_heap": [list(x) for x in top_heap],
+            "top_answer_k": int(top_answer_k),
+            "top_answer_heap": [list(x) for x in top_answer_heap],
+            "top_answer_seen": int(top_answer_seen),
+            "top_answer_heap_updates": int(top_answer_heap_updates),
+            "last_elevated_chunk_idx": (
+                int(last_elevated_chunk_idx) if last_elevated_chunk_idx is not None else None
+            ),
+            "last_global_max_chunk_idx": (
+                int(last_global_max_chunk_idx) if last_global_max_chunk_idx is not None else None
+            ),
+            "next_task_start": int(total_triples),
+            "next_chunk_idx": int(n_chunks + 1),
+            "elapsed_s": float(elapsed_s_final),
+            "baseline_launch_rate": baseline_launch_rate,
+            "baseline_is_warmup_safe": bool(baseline_launch_rate is not None),
+            "cumulative_pruned_threads": int(cumulative_pruned_threads),
+            "cumulative_full_prune_blocks": int(cumulative_full_prune_blocks),
+            "cumulative_blocks_considered": int(cumulative_blocks_considered),
+            "cumulative_active_threads": int(cumulative_active_threads),
+            "scheduler_pruned_total": int(scheduler_pruned_total),
+            "scheduler_pruned_tail_total": int(scheduler_pruned_tail_total),
+            "scheduler_pruned_singleton_total": int(scheduler_pruned_singleton_total),
+            "cumulative_considered": int(prune_considered_final),
+            "dispatch_latency_ms_total": float(dispatch_latency_ms_total),
+            "dispatch_latency_samples": int(dispatch_latency_samples),
+            "cpu_loop_ms_total": float(cpu_loop_ms_total),
+            "cpu_loop_samples": int(cpu_loop_samples),
+            "cpu_build_ms_total": float(cpu_build_ms_total),
+            "cpu_build_overhang_ms_total": float(cpu_build_overhang_ms_total),
+            "cpu_build_samples": int(cpu_build_samples),
+            "gpu_exec_ms_total": float(gpu_exec_ms_total),
+            "gpu_exec_samples": int(gpu_exec_samples),
+            "cpu_overhead_ms_total": float(cpu_overhead_ms_total),
+            "cpu_overhead_samples": int(cpu_overhead_samples),
+            "chunk_non_gpu_ms_total": float(chunk_non_gpu_ms_total),
+            "chunk_non_gpu_samples": int(chunk_non_gpu_samples),
+            "sched_i": int(sched_i) if dispatch_mode == "hybrid" else None,
+            "sched_j": int(sched_j) if dispatch_mode == "hybrid" else None,
+            "sched_k": int(sched_k) if dispatch_mode == "hybrid" else None,
+            "completed": True,
+        }
+        _save_checkpoint(checkpoint_file, final_state)
+        final_snapshot_file = _save_timestamped_checkpoint_snapshot(checkpoint_file, final_state)
+        stats["final_checkpoint_file"] = final_snapshot_file
     if return_stats:
         return results, stats
     return results

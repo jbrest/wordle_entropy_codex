@@ -11,3 +11,7 @@ __pycache__/
 run.wordle3.log
 *.so
 *.deb
+.chunk_sweep_mode3_*.checkpoint.json
+.wordle3_results_*.json
+.codex
+.claude/
